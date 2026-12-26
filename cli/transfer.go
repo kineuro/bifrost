@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf16"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -129,15 +130,62 @@ func fileBase(root string) string {
 	return root
 }
 
-// joinRemote puts a relative path under a bridge folder the way push does: backslashes become separators and the
+// joinRemote puts a relative path under a bridge folder, the one mapping push and verify share. Backslashes become
+// separators, empty and "." segments drop out (a name like `DICOM\I0`, written on Windows, lands as DICOM/I0), and the
 // prefix loses its slashes at both ends, so "--to /" is the bridge's root. verify used to keep the slash and looked
 // for "/name", which it never found, so everything pushed with --to / verified as missing.
 func joinRemote(prefix, rel string) string {
-	prefix = strings.Trim(strings.ReplaceAll(prefix, "\\", "/"), "/")
+	prefix = visibleControls(strings.Trim(strings.ReplaceAll(prefix, "\\", "/"), "/"))
+	parts := strings.Split(strings.ReplaceAll(rel, "\\", "/"), "/")
+	out := parts[:0]
+	for _, s := range parts {
+		if s != "" && s != "." {
+			out = append(out, s)
+		}
+	}
+	rel = visibleControls(strings.Join(out, "/"))
 	if prefix == "" {
 		return rel
 	}
 	return prefix + "/" + rel
+}
+
+// visibleControls swaps each control character in a name for its picture (a carriage return becomes U+240D), because
+// the server takes no control characters in a path. Such names are legal on Linux and macOS (an instrument that ends a
+// name with a line break, macOS's "Icon\r"), and one of them used to end the whole push with "plan: invalid path".
+func visibleControls(s string) string {
+	if strings.IndexFunc(s, func(r rune) bool { return r < 0x20 }) < 0 {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 {
+			b.WriteRune(0x2400 + rune(s[i]))
+		} else {
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+// refused says why the server would turn a path down (its cleanPath), so that one such file fails alone instead of
+// taking the plan of 20,000 with it.
+func refused(p string) error {
+	parts := strings.Split(p, "/")
+	if len(parts) > 64 {
+		return errors.New("path too deep for the bridge")
+	}
+	for _, s := range parts {
+		switch {
+		case s == "..":
+			return errors.New("the bridge takes no .. in a path")
+		case strings.HasPrefix(s, ".bifrost"):
+			return errors.New("names that begin with .bifrost belong to the server")
+		case len(utf16.Encode([]rune(s))) > 255:
+			return errors.New("a name longer than 255 characters")
+		}
+	}
+	return nil
 }
 
 // walkFiles reads the tree under root with a fixed pool of workers (a directory is the unit of work) and sends
@@ -556,6 +604,14 @@ func planChunk(ctx context.Context, c *Client, files []localFile, remote func(st
 		}{Files: make([]planFile, 0, len(slice))}
 		for j := range slice {
 			p := remote(slice[j].rel)
+			err := refused(p)
+			if err == nil && byRemote[p] != nil {
+				err = errors.New("another file here lands on the same path on the bridge")
+			}
+			if err != nil {
+				prog.fail(slice[j].rel, err)
+				continue
+			}
 			byRemote[p] = &slice[j]
 			req.Files = append(req.Files, planFile{Path: p, Size: slice[j].size, Sha256: slice[j].sha})
 		}
@@ -616,26 +672,7 @@ func cmdPush(ctx context.Context, args []string) error {
 		}
 	}
 	prefix = strings.Trim(strings.ReplaceAll(prefix, "\\", "/"), "/")
-	// Mirror the server's cleanPath: backslashes become separators, empty and "." segments drop out.
-	// A name like `DICOM\I0` (written on Windows) lands as DICOM/I0 on both ends, so the plan
-	// response keys match ours.
-	cleanRel := func(rel string) string {
-		parts := strings.Split(strings.ReplaceAll(rel, "\\", "/"), "/")
-		out := parts[:0]
-		for _, s := range parts {
-			if s != "" && s != "." {
-				out = append(out, s)
-			}
-		}
-		return strings.Join(out, "/")
-	}
-	remote := func(rel string) string {
-		rel = cleanRel(rel)
-		if prefix == "" {
-			return rel
-		}
-		return prefix + "/" + rel
-	}
+	remote := func(rel string) string { return joinRemote(prefix, rel) }
 	// A push used to index the whole tree, then plan all of it, then send it: every path was held twice over,
 	// with a map across all of them on top, so a study of a few million files cost gigabytes. That is what the
 	// Synology's kernel killed a three day multiple_ms push for on 2026-09-05, at 6.9 GB on a 7.9 GB machine.
@@ -755,6 +792,10 @@ func cmdPush(ctx context.Context, args []string) error {
 	}
 	if o.dryRun {
 		return nil
+	}
+	if n := atomic.LoadInt64(&prog.failed); toSend == 0 && n > 0 {
+		prog.finish(fmt.Sprintf("nothing sent; %d files cannot go to the bridge", n))
+		return fmt.Errorf("transfer finished with %d failed files", n)
 	}
 	if toSend == 0 {
 		prog.finish("nothing to send; everything is already on the bridge")
@@ -1738,7 +1779,7 @@ func cmdVerify(ctx context.Context, args []string) error {
 		Files []Entry `json:"files"`
 	}
 	if err := retry(ctx, 5, func() error {
-		return c.json(ctx, "GET", "/api/manifest?box="+box+"&path="+url.QueryEscape(prefix), nil, &man)
+		return c.json(ctx, "GET", "/api/manifest?box="+box+"&path="+url.QueryEscape(visibleControls(prefix)), nil, &man)
 	}); err != nil {
 		return err
 	}
