@@ -6,6 +6,11 @@ The server, the web page and the CLI are released together under one version. `b
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-26
+
+### Fixed
+- One file name the bridge does not take no longer stops a push. The server refuses a path with a control character in it, but such a name is legal on Linux and macOS (a name that ends in a line break, macOS's `Icon\r`), and the refusal failed the whole plan, up to 20,000 files at a time, so the push ended with `plan: invalid path` on every attempt. The CLI now sends such a name with each control character replaced by its visible picture (a carriage return becomes `␍`, U+240D), and `bifrost verify` looks for it the same way. A name the bridge cannot take at all (one that begins with `.bifrost`, one longer than 255 characters, a path more than 64 levels deep, or a second file that would land on the same path) is reported as failed and the rest of the push goes on. Paths without control characters are sent as before, so a push begun with an older CLI resumes. The server is unchanged.
+
 ## [1.3.1] - 2026-11-02
 
 ### Fixed
